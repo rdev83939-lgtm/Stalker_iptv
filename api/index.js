@@ -67,6 +67,62 @@ const meta = (s, c) => ({
   ...(c.logo && { poster: /^https?:/.test(c.logo) ? c.logo : `${s.base}/misc/logos/320/${c.logo}` })
 });
 
+// VOD and series. There is no "get by id" call, so the Stremio id carries what we need.
+const pack = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+const unpack = t => JSON.parse(Buffer.from(t, 'base64url').toString());
+const KIND = { movie: 'vod', series: 'series' };
+
+async function categories(s, kind) {
+  s.cats ||= {};
+  s.cats[kind] ||= (await call(s, { type: kind, action: 'get_categories' })).filter(c => c.id !== '*');
+  return s.cats[kind];
+}
+
+async function library(s, kind, extra) {
+  const q = { type: kind, action: 'get_ordered_list', sortby: 'added', category: '*' };
+  if (extra.get('genre')) {
+    const g = (await categories(s, kind)).find(c => c.title === extra.get('genre'));
+    if (!g) return [];
+    q.category = g.id;
+  }
+  if (extra.get('search')) q.search = extra.get('search');
+  const skip = Number(extra.get('skip')) || 0;
+  const probe = await call(s, { ...q, p: 1 });
+  const size = Number(probe.max_page_items) || 14;
+  const first = Math.floor(skip / size) + 1;
+  const last = Math.min(Math.ceil((skip + 100) / size), Math.ceil(Number(probe.total_items) / size) || 1);
+  const pages = await Promise.all(Array.from({ length: Math.max(0, last - first + 1) },
+    (_, i) => first + i === 1 ? probe : call(s, { ...q, p: first + i })));
+  return pages.flatMap(x => x.data).slice(skip % size, skip % size + 100);
+}
+
+function preview(s, kind, v) {
+  const pic = v.screenshot_uri && new URL(v.screenshot_uri, s.base + '/').href;
+  const eps = Array.isArray(v.series) && v.series.length ? v.series : undefined;
+  const d = { k: kind, i: String(v.id), n: v.name, p: pic, c: v.cmd, e: eps, d: v.description?.slice(0, 200), y: v.year };
+  return {
+    id: 'stalker:lib:' + pack(d),
+    type: kind === 'series' || eps ? 'series' : 'movie',
+    name: v.name, poster: pic, description: d.d, releaseInfo: v.year || undefined
+  };
+}
+
+async function seasons(s, d) {
+  if (d.e) return [{ number: 1, cmd: d.c, episodes: d.e }];
+  const r = await call(s, { type: d.k, action: 'get_ordered_list', movie_id: d.i, season_id: 0, episode_id: 0, p: 1 });
+  return r.data.map((x, i) => ({
+    number: Number(String(x.name).match(/\d+/)?.[0] || i + 1),
+    cmd: x.cmd, episodes: x.series || []
+  }));
+}
+
+async function play(s, type, cmd, title, series) {
+  const link = await call(s, { type, action: 'create_link', cmd, ...(series && { series }) });
+  const url = String(link?.cmd || '').trim().split(/\s+/).pop();
+  if (!/^https?:/.test(url)) return [];
+  return [{ url, title, behaviorHints: { notWebReady: true, proxyHeaders: { request: { 'User-Agent': s.ua } } } }];
+}
+
 const PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stalker TV for Stremio</title>
 <style>
@@ -115,23 +171,56 @@ module.exports = async (req, res) => {
     if (resource === 'manifest.json') {
       decode(cfg);
       let options = [];
-      try { options = (await genres(await session(cfg))).map(g => g.title); }
-      catch (e) { console.error(e.message); }
+      const extras = o => [{ name: 'search' }, { name: 'skip' }, ...(o.length ? [{ name: 'genre', options: o }] : [])];
+      const vodCatalogs = [];
+      try {
+        const s = await session(cfg);
+        const [live, movies, shows] = await Promise.allSettled([genres(s), categories(s, 'vod'), categories(s, 'series')]);
+        if (live.value) options = live.value.map(g => g.title);
+        for (const [r, type, name] of [[movies, 'movie', 'My movies'], [shows, 'series', 'My series']])
+          if (r.value?.length) vodCatalogs.push({ type, id: 'stalker', name, extra: extras(r.value.map(c => c.title)) });
+      } catch (e) { console.error(e.message); }
       return send({
-        id: 'community.stalker.tv', version: '1.0.0', name: 'Stalker TV',
+        id: 'community.stalker.tv', version: '1.1.0', name: 'Stalker TV',
         description: 'Your own Stalker portal channels',
         logo: `https://${req.headers.host}/logo.png`,
-        resources: ['catalog', 'meta', 'stream'], types: ['tv'], idPrefixes: ['stalker:'],
+        resources: ['catalog', 'meta', 'stream'], types: ['tv', 'movie', 'series'], idPrefixes: ['stalker:'],
         catalogs: [{ type: 'tv', id: 'stalker', name: 'My channels', extra: [
           { name: 'search' }, { name: 'skip' },
           ...(options.length ? [{ name: 'genre', options }] : [])
-        ] }],
+        ] }, ...vodCatalogs],
         behaviorHints: { configurable: true }
       });
     }
 
-    if (type !== 'tv' || !rest.length) return send({ error: 'Not found' }, 404);
+    if (!['tv', 'movie', 'series'].includes(type) || !rest.length) return send({ error: 'Not found' }, 404);
     const s = await session(cfg);
+
+    if (resource === 'catalog' && KIND[type]) {
+      const extra = new URLSearchParams((rest[1] || '').replace(/\.json$/, ''));
+      return send({ metas: (await library(s, KIND[type], extra)).map(v => preview(s, KIND[type], v)) });
+    }
+    const full = decodeURIComponent(rest[0]).replace(/\.json$/, '');
+    if (full.startsWith('stalker:lib:')) {
+      const [, , token, season, episode] = full.split(':');
+      const d = unpack(token);
+      const id = 'stalker:lib:' + token;
+      const isSeries = d.k === 'series' || d.e;
+      if (resource === 'meta') {
+        const videos = isSeries ? (await seasons(s, d)).flatMap(x => x.episodes.map(n => ({
+          id: `${id}:${x.number}:${n}`, title: 'Episode ' + n, season: x.number, episode: Number(n),
+          released: new Date(0).toISOString()
+        }))) : undefined;
+        return send({ meta: { id, type: isSeries ? 'series' : 'movie', name: d.n, poster: d.p,
+          background: d.p, description: d.d, releaseInfo: d.y || undefined, videos } });
+      }
+      if (resource === 'stream') {
+        if (!isSeries) return send({ streams: await play(s, 'vod', d.c, d.n) });
+        const x = (await seasons(s, d)).find(x => x.number === Number(season));
+        return send({ streams: x ? await play(s, 'vod', x.cmd, `${d.n} S${season}E${episode}`, episode) : [] });
+      }
+      return send({ error: 'Not found' }, 404);
+    }
     const list = await channels(s);
 
     if (resource === 'catalog') {
