@@ -1,14 +1,19 @@
 const UA = 'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3';
+const xtream = require('./_xtream');
 const sessions = new Map(); // warm-instance cache only
 
 function decode(cfg) {
-  const { url, mac, ua } = JSON.parse(Buffer.from(cfg, 'base64url').toString());
-  if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(mac)) throw new Error('Bad MAC');
+  const { url, mac, ua: agent, kind, user, pass } = JSON.parse(Buffer.from(cfg, 'base64url').toString());
+  const isX = kind === 'xtream';
+  if (isX ? !(user && pass) : !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(mac)) throw new Error(isX ? 'Missing login' : 'Bad MAC');
+  const ua = String(agent || '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 300) || UA;
   const u = new URL(url);
   if (!/^https?:$/.test(u.protocol) || /^(localhost$|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.|\[)/.test(u.hostname))
     throw new Error('Portal URL not allowed');
   const base = (u.origin + u.pathname).replace(/\/(c\/?)?(index\.html)?$/, '').replace(/\/+$/, '');
-  return { base, mac: mac.toUpperCase(), ua: String(ua || '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 300) || UA };
+  if (isX) return { isX, ua, user: String(user), pass: String(pass),
+    base: (u.origin + u.pathname).replace(/\/(player_api|get)\.php$/, '').replace(/\/+$/, '') };
+  return { base, mac: mac.toUpperCase(), ua };
 }
 
 async function call(s, params) {
@@ -129,22 +134,27 @@ const PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content
 :root{color-scheme:light dark}
 body{font:17px/1.5 system-ui,sans-serif;max-width:420px;margin:0 auto;padding:32px 20px}
 h1{font-size:28px;border-bottom:6px solid #e0a100;padding-bottom:8px}
-input,button,a,textarea{box-sizing:border-box;width:100%;font:inherit;padding:12px;margin:6px 0;display:block}
+fieldset{border:0;padding:0;margin:0}
+input,select,button,a,textarea{box-sizing:border-box;width:100%;font:inherit;padding:12px;margin:6px 0;display:block}
 button{font-weight:700;background:#e0a100;color:#000;border:0;border-radius:6px}
 </style>
 <img src="/logo.png" alt="Stalker TV logo" width="96" height="96">
 <h1>Your channels in Stremio</h1>
 <form id="f">
-<label>Portal URL<input id="url" type="url" required placeholder="http://host:port/c/"></label>
-<label>MAC address<input id="mac" required placeholder="00:1A:79:XX:XX:XX" pattern="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"></label>
+<label>Login type<select id="kind"><option value="stalker">Stalker (MAC)</option><option value="xtream">Xtream Codes</option></select></label>
+<label>Server URL<input id="url" type="url" required placeholder="http://host:port/c/"></label>
+<fieldset id="fs"><label>MAC address<input id="mac" required placeholder="00:1A:79:XX:XX:XX" pattern="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"></label></fieldset>
+<fieldset id="fx" hidden disabled><label>Username<input id="user" required></label>
+<label>Password<input id="pass" type="password" required></label></fieldset>
 <label>User agent (optional)<input id="ua" maxlength="300" placeholder="Leave empty for MAG box default"></label>
 <button>Create my addon link</button>
 </form>
 <div id="out" hidden><a id="open">Open in Stremio</a><textarea id="link" rows="4" readonly></textarea>
-<p>Keep this link private. It contains your URL and MAC.</p></div>
+<p>Keep this link private. It contains your login details.</p></div>
 <script>
+kind.onchange=()=>{const x=kind.value==='xtream';fx.hidden=fx.disabled=!x;fs.hidden=fs.disabled=x};kind.onchange();
 f.onsubmit=e=>{e.preventDefault();
-const j=JSON.stringify({url:url.value.trim(),mac:mac.value.trim(),ua:ua.value.trim()||undefined});
+const j=JSON.stringify({url:url.value.trim(),...(kind.value==='xtream'?{kind:'xtream',user:user.value.trim(),pass:pass.value}:{mac:mac.value.trim()}),ua:ua.value.trim()||undefined});
 const b=btoa(String.fromCharCode(...new TextEncoder().encode(j))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
 const m=location.host+'/'+b+'/manifest.json';
 document.getElementById('open').href='stremio://'+m;
@@ -168,8 +178,10 @@ module.exports = async (req, res) => {
     }
     const [cfg, resource, type, ...rest] = parts;
 
+    const config = decode(cfg);
+    if (config.isX) return await xtream(config, { resource, type, rest, send, host: req.headers.host });
+
     if (resource === 'manifest.json') {
-      decode(cfg);
       let options = [];
       const extras = o => [{ name: 'search' }, { name: 'skip' }, ...(o.length ? [{ name: 'genre', options: o }] : [])];
       const vodCatalogs = [];
